@@ -56,3 +56,85 @@ jobs:
           path: dist/FT-Sim-*.apk
           if-no-files-found: error
           retention-days: 30
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          echo "Racine de compilation : $(pwd)"
+          echo "Fichiers Gradle présents :"
+          ls -la
+          ls -la app
+
+          if [[ -f "./gradlew" ]]; then
+            chmod +x ./gradlew
+            ./gradlew --version
+            ./gradlew --no-daemon :app:tasks --all | tee "$RUNNER_TEMP/ftsim-tasks.txt"
+          else
+            gradle --version
+            gradle --no-daemon :app:tasks --all | tee "$RUNNER_TEMP/ftsim-tasks.txt"
+          fi
+
+          grep -q 'assembleDebug' "$RUNNER_TEMP/ftsim-tasks.txt" || {
+            echo "::error::La tâche assembleDebug n'est pas déclarée dans le projet extrait."
+            exit 1
+          }
+
+      - name: Build debug APK
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          if [[ -f "./gradlew" ]]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon --stacktrace :app:assembleDebug
+          else
+            gradle --no-daemon --stacktrace :app:assembleDebug
+          fi
+
+      - name: Verify and rename APK
+        id: apk
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+          ARCHIVE: ${{ steps.project.outputs.archive }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          [[ -f "$APK" ]] || {
+            echo "::error::APK non généré : $APK"
+            find app/build/outputs -maxdepth 5 -type f -print 2>/dev/null || true
+            exit 1
+          }
+
+          VERSION="${ARCHIVE#FT-Sim-}"
+          VERSION="${VERSION%.zip}"
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          OUTPUT="$GITHUB_WORKSPACE/dist/FT-Sim-${VERSION}.apk"
+          cp "$APK" "$OUTPUT"
+
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          if [[ -x "$BUILD_TOOLS_DIR/apksigner" ]]; then
+            "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$OUTPUT"
+          else
+            echo "::error::apksigner introuvable dans le SDK Android."
+            exit 1
+          fi
+
+          sha256sum "$OUTPUT"
+          echo "apk_file=FT-Sim-${VERSION}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Upload FT Sim APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FT-Sim-APK
+          path: dist/FT-Sim-*.apk
+          if-no-files-found: error
+          retention-days: 30
