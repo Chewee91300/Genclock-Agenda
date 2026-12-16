@@ -8,10 +8,10 @@ on:
         required: false
         type: string
 
-  push:
+    push:
     branches:
       - main
-    paths-ignore:
+    paths:
       - "Bellendar-*.zip"
 
 permissions:
