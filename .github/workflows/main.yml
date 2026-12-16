@@ -1,0 +1,203 @@
+name: Construire APK Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_name:
+        description: "Nom exact de l'archive (laisser vide pour prendre automatiquement la dernière version)"
+        required: false
+        type: string
+
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "Bellendar-*.zip"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Installer Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Installer Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Sélectionner et décompresser la bonne archive
+        env:
+          REQUESTED_ARCHIVE: ${{ inputs.archive_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p extracted
+
+          if [ -z "${REQUESTED_ARCHIVE:-}" ]; then
+            echo "Recherche automatique de la dernière version..."
+
+            REQUESTED_ARCHIVE=$(
+              find . -maxdepth 1 -type f \
+                -regextype posix-extended \
+                -regex './Bellendar-[0-9]+\.[0-9]+\.[0-9]+\.zip' \
+                -printf '%f\n' | sort -V | tail -n 1
+            )
+
+            if [ -z "$REQUESTED_ARCHIVE" ]; then
+              echo "::error::Aucune archive Bellendar trouvée."
+              exit 1
+            fi
+          fi
+
+          if [[ ! "$REQUESTED_ARCHIVE" =~ ^Bellendar-[0-9]+\.[0-9]+\.[0-9]+\.zip$ ]]; then
+            echo "::error::Nom d'archive invalide."
+            exit 1
+          fi
+
+          if [ ! -f "$REQUESTED_ARCHIVE" ]; then
+            echo "::error::Archive introuvable : $REQUESTED_ARCHIVE"
+            exit 1
+          fi
+
+          echo "ARCHIVE_SELECTIONNEE=$REQUESTED_ARCHIVE" >> "$GITHUB_ENV"
+
+          echo "Archive sélectionnée : $REQUESTED_ARCHIVE"
+          sha256sum "$REQUESTED_ARCHIVE"
+
+          unzip -o "$REQUESTED_ARCHIVE" -d extracted
+
+          mapfile -t PROJECT_ROOTS < <(
+            find extracted -type f \
+              -path "*/app/build.gradle.kts" \
+              -print | sed 's|/app/build.gradle.kts$||' | sort -u
+          )
+
+          if [ "${#PROJECT_ROOTS[@]}" -ne 1 ]; then
+            echo "::error::Un seul projet Android est attendu."
+            printf '%s\n' "${PROJECT_ROOTS[@]}"
+            exit 1
+          fi
+
+          PROJECT_ROOT="${PROJECT_ROOTS[0]}"
+          cp -a "$PROJECT_ROOT"/. "$GITHUB_WORKSPACE"/
+
+      - name: Vérifier le projet et lire la version
+        run: |
+          set -euo pipefail
+
+          test -f app/build.gradle.kts
+          test -f settings.gradle.kts
+
+          VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)
+          VERSION_CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts | head -n 1)
+
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
+            echo "::error::Version introuvable."
+            exit 1
+          fi
+
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+
+          echo "Archive : $ARCHIVE_SELECTIONNEE"
+          echo "Version : $VERSION_NAME"
+          echo "VersionCode : $VERSION_CODE"
+
+      - name: Préparer la clé de signature persistante
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "::error::Secret DEBUG_KEYSTORE_BASE64 absent."
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.android"
+
+          printf '%s' "$DEBUG_KEYSTORE_BASE64" \
+            | base64 --decode > "$HOME/.android/debug.keystore"
+
+          keytool -list \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android \
+            -alias androiddebugkey
+
+      - name: Compiler APK
+        run: gradle --no-daemon :app:assembleDebug
+
+      - name: Vérifier et renommer APK
+        run: |
+          set -euo pipefail
+
+          APK_SOURCE="app/build/outputs/apk/debug/app-debug.apk"
+          APK_NAME="Bellendar-${VERSION_NAME}.apk"
+
+          test -f "$APK_SOURCE"
+
+          cp "$APK_SOURCE" "$APK_NAME"
+
+          echo "APK généré : $APK_NAME"
+          ls -lh "$APK_NAME"
+
+          # Vérification du format APK et de sa signature.
+          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)/aapt" dump badging "$APK_NAME" | head -n 1
+
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          "$BUILD_TOOLS_DIR/apksigner" verify "$APK_NAME"
+
+      - name: Publier APK directement
+        uses: actions/upload-artifact@v7
+        with:
+          name: Bellendar-${{ env.VERSION_NAME }}
+          path: Bellendar-${{ env.VERSION_NAME }}.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Nettoyer les anciennes versions ZIP
+        if: success() && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t VERSIONS < <(
+            find . -maxdepth 1 -type f \
+              -regextype posix-extended \
+              -regex './Bellendar-[0-9]+\.[0-9]+\.[0-9]+\.zip' \
+              -printf '%f\n' | sort -Vr
+          )
+
+          COUNT=${#VERSIONS[@]}
+
+          if [ "$COUNT" -le 2 ]; then
+            echo "Deux archives ou moins : aucune suppression."
+            exit 0
+          fi
+
+          echo "Archives conservées :"
+          echo "${VERSIONS[0]}"
+          echo "${VERSIONS[1]}"
+
+          for ((i=2; i<COUNT; i++)); do
+            git rm -- "${VERSIONS[$i]}"
+          done
+
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git commit -m "Nettoyage automatique des anciennes versions ZIP"
+          git push origin HEAD:main 
